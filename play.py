@@ -126,8 +126,10 @@ def on_turn(
                         return place_bomb(countdown)
 
             # Priority 4: Endgame optimization
-            endgame_move = choose_endgame(state)
-
+            
+            endgame_move = choose_endgame(
+    state, possible_opponents
+)
             if endgame_move in valid:
 
                 chosen = endgame_move

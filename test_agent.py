@@ -259,15 +259,16 @@ class TestAgent(unittest.TestCase):
     def test_endgame(self):
 
         state = create_state(
-            pos=(0, 0),
-            opp=(2, 2),
-            trails={
-                (0, 2),
-                (1, 0),
-                (1, 1),
-                (1, 2)
-            }
-        )
+    pos=(0, 0),
+    opp=(2, 2),
+    turn=15,
+    trails={
+        (0, 2),
+        (1, 0),
+        (1, 1),
+        (1, 2)
+    }
+)
 
         self.assertEqual(
             choose_endgame(state), "E"

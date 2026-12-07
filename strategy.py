@@ -154,30 +154,57 @@ def future_mobility(pos, blocked, size):
 
 
 # Evaluate candidate positions
+
 def evaluate_position(pos, blocked, size):
 
     area = flood_fill(pos, blocked, size)
 
     path = survival_path(pos, blocked, size)
 
-    mobility = len(list(
-        neighbours(pos, blocked, size)
-    ))
+    options = list(neighbours(pos, blocked, size))
+
+    mobility = len(options)
+
+    if mobility == 0:
+        return -100000
+
+    # Evaluate territory after the next move
+    next_areas = [
+        flood_fill(nxt, blocked | {pos}, size)
+        for nxt in options
+    ]
+
+    best_future_area = max(next_areas)
+
+    # Count moves that preserve accessible territory
+    safe_exits = sum(
+        1 for value in next_areas
+        if value >= max(1, area * 0.6)
+    )
 
     score = (
-        area * 3
-        + path * 6
-        + mobility * 3
+        area * 5
+        + path * 12
+        + mobility * 8
+        + best_future_area * 5
+        + safe_exits * 10
         + future_mobility(pos, blocked, size)
     )
 
-    if mobility == 0:
-        score -= 10000
+    # Penalize restricted escape routes
+    if mobility == 1:
+        score -= 60
 
-    elif mobility == 1:
-        score -= 15
+    elif mobility == 2:
+        score -= 20
+
+    # Penalize losing accessible territory
+    territory_loss = area - best_future_area - 1
+
+    score -= max(0, territory_loss) * 10
 
     return score
+
 
 
 # Main decision-making function

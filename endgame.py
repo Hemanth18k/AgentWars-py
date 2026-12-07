@@ -1,11 +1,10 @@
 
 import time
 from functools import lru_cache
-
 from client.types import DIR_DELTAS
 
-TIME_LIMIT = 0.15
-MAX_EXACT_CELLS = 18
+TIME_LIMIT = 0.35
+MAX_EXACT_CELLS = 22
 
 
 def neighbours(pos, blocked, size):
@@ -46,19 +45,20 @@ class SearchTimeout(Exception):
     pass
 
 
-def choose_endgame(state):
+def choose_endgame(state, possible_opponents=None):
 
     board = state.board
+    size = board.size
 
-    # Avoid exact search during bomb activity
+    # Avoid endgame search during bomb activity
     if state.placed is not None:
         return None
 
     if state.pickup or state.has_bomb:
         return None
 
-    # Require confirmed opponent position
-    if board.opp is None:
+    # A future bomb spawn could reconnect territories
+    if state.t <= 12:
         return None
 
     blocked = (
@@ -67,11 +67,25 @@ def choose_endgame(state):
     )
 
     my_area = reachable(
-        board.pos, blocked, board.size
+        board.pos, blocked, size
     )
 
-    # Only optimize separated territories
-    if board.opp in my_area:
+    # Check visible and hidden opponent positions
+    if board.opp is not None:
+
+        opponents = {board.opp}
+
+    else:
+
+        opponents = set(
+            possible_opponents or []
+        )
+
+    if not opponents:
+        return None
+
+    # Only search when territories appear separated
+    if my_area & opponents:
         return None
 
     if len(my_area) > MAX_EXACT_CELLS:
@@ -84,7 +98,12 @@ def choose_endgame(state):
         for i, cell in enumerate(sorted(my_area))
     }
 
-    @lru_cache(maxsize=None)
+    start_mask = 1 << cells[board.pos]
+
+    best_move = None
+    best_score = -1
+
+    @lru_cache(maxsize=100000)
     def longest_path(pos, visited):
 
         if time.perf_counter() >= deadline:
@@ -92,17 +111,28 @@ def choose_endgame(state):
 
         best = 0
 
-        for nxt in neighbours(
-            pos, blocked, board.size
-        ):
+        options = [
+            nxt for nxt in neighbours(
+                pos, blocked, size
+            )
+            if nxt in cells
+            and not visited & (1 << cells[nxt])
+        ]
 
-            if nxt not in cells:
-                continue
+        # Explore constrained cells first
+        options.sort(
+            key=lambda nxt: sum(
+                1 for cell in neighbours(
+                    nxt, blocked, size
+                )
+                if cell in cells
+                and not visited & (1 << cells[cell])
+            )
+        )
+
+        for nxt in options:
 
             bit = 1 << cells[nxt]
-
-            if visited & bit:
-                continue
 
             length = 1 + longest_path(
                 nxt, visited | bit
@@ -110,12 +140,13 @@ def choose_endgame(state):
 
             best = max(best, length)
 
+            # Stop if every remaining cell is visited
+            remaining = len(cells) - visited.bit_count()
+
+            if best == remaining:
+                break
+
         return best
-
-    best_move = None
-    best_score = -1
-
-    start_mask = 1 << cells[board.pos]
 
     try:
 
@@ -126,20 +157,26 @@ def choose_endgame(state):
             if target not in cells:
                 continue
 
-            mask = start_mask | (1 << cells[target])
+            mask = start_mask | (
+                1 << cells[target]
+            )
 
-            score = 1 + longest_path(target, mask)
+            score = 1 + longest_path(
+                target, mask
+            )
 
             if score > best_score:
 
                 best_score = score
                 best_move = direction
 
-            # All reachable cells can be visited
             if best_score == len(my_area) - 1:
                 break
 
     except SearchTimeout:
         pass
+
+    finally:
+        longest_path.cache_clear()
 
     return best_move
