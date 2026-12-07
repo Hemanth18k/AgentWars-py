@@ -1,10 +1,25 @@
 
-
 import time
+from time_manager import SearchTimeout
+from adaptive import select_strategy, get_strategy
 from opponent import opponent_risk
 from search import search_move
 from collections import deque
 from functools import lru_cache
+from contextvars import ContextVar
+
+
+_active_deadline = ContextVar(
+    "strategy_deadline", default=None
+)
+
+
+def check_deadline():
+    deadline = _active_deadline.get()
+
+    if deadline is not None and time.perf_counter() >= deadline:
+        raise SearchTimeout()
+
 
 DIRECTIONS = [
     (-1, 0), (-1, 1), (0, 1), (1, 1),
@@ -56,18 +71,15 @@ def bfs(start, blocked, size):
 
     while queue:
 
+        check_deadline()
+
         current = queue.popleft()
 
-        for nxt in neighbours(
-            current, blocked, size
-        ):
+        for nxt in neighbours(current, blocked, size):
 
             if nxt not in distances:
 
-                distances[nxt] = (
-                    distances[current] + 1
-                )
-
+                distances[nxt] = distances[current] + 1
                 queue.append(nxt)
 
     return distances
@@ -115,6 +127,8 @@ def survival_path(start, blocked, size):
 
     while True:
 
+        check_deadline()
+
         visited.add(current)
 
         options = list(
@@ -139,7 +153,7 @@ def survival_path(start, blocked, size):
     return length
 
 
-# NEW: Articulation point detection
+# Articulation point detection
 def articulation_points(start, blocked, size):
 
     discovery = {}
@@ -153,15 +167,15 @@ def articulation_points(start, blocked, size):
 
         nonlocal timer
 
+        check_deadline()
+
         discovery[node] = timer
         low[node] = timer
 
         timer += 1
         children = 0
 
-        for nxt in neighbours(
-            node, blocked, size
-        ):
+        for nxt in neighbours(node, blocked, size):
 
             if nxt not in discovery:
 
@@ -195,7 +209,7 @@ def articulation_points(start, blocked, size):
     return critical
 
 
-# NEW: Detect territory lost after leaving a cell
+# Detect territory lost after leaving a cell
 def articulation_penalty(pos, blocked, size):
 
     options = list(
@@ -257,10 +271,16 @@ def future_mobility(pos, blocked, size):
     return len(options) * 4 + best * 3
 
 
-# NEW: Multi-step beam search
+# Adaptive multi-step beam search
 def beam_survival(
-    start, blocked, size, deadline
+    start,
+    blocked,
+    size,
+    deadline,
+    weights=None
 ):
+
+    weights = weights or get_strategy("BALANCED")
 
     initial_blocked = frozenset(blocked)
 
@@ -272,7 +292,6 @@ def beam_survival(
         start, initial_blocked, size
     )
 
-    # State: position, blocked cells, moves
     beam = [
         (start, initial_blocked, 0)
     ]
@@ -334,10 +353,16 @@ def beam_survival(
                     estimated_survival
                 )
 
+                # Adaptive beam scoring
                 rank = (
-                    estimated_survival * 15
-                    + area * 4
-                    + mobility * 3
+                    estimated_survival
+                    * 15 * weights.survival
+
+                    + area
+                    * 4 * weights.territory
+
+                    + mobility
+                    * 3 * weights.mobility
                 )
 
                 expanded.append((
@@ -347,7 +372,6 @@ def beam_survival(
                     moves + 1
                 ))
 
-                # A complete route has been found
                 if best_score >= initial_area:
                     return best_score
 
@@ -368,8 +392,15 @@ def beam_survival(
     return best_score
 
 
-# Improved candidate evaluation
-def evaluate_position(pos, blocked, size):
+# Adaptive candidate evaluation
+def evaluate_position(
+    pos,
+    blocked,
+    size,
+    weights=None
+):
+
+    weights = weights or get_strategy("BALANCED")
 
     options = list(
         neighbours(pos, blocked, size)
@@ -402,39 +433,60 @@ def evaluate_position(pos, blocked, size):
         if value >= max(1, area * 0.6)
     )
 
+    # Dynamic evaluation weights
     score = (
-        area * 5
-        + path * 12
-        + mobility * 8
-        + best_future_area * 5
-        + safe_exits * 10
-        + future_mobility(
+        area * 5 * weights.territory
+
+        + path * 12 * weights.survival
+
+        + mobility * 8 * weights.mobility
+
+        + best_future_area
+        * 5 * weights.territory
+
+        + safe_exits
+        * 10 * weights.escape
+
+        + weights.mobility * future_mobility(
             pos, blocked, size
         )
     )
 
     if mobility == 1:
-        score -= 60
+
+        score -= 60 * weights.escape
 
     elif mobility == 2:
-        score -= 20
+
+        score -= 20 * weights.escape
 
     territory_loss = (
         area - best_future_area - 1
     )
 
-    score -= max(0, territory_loss) * 10
+    score -= (
+        max(0, territory_loss)
+        * 10
+        * weights.escape
+    )
 
-    # NEW: Penalize critical territory splits
-    score -= articulation_penalty(
-        pos, blocked, size
+    # Penalize critical territory splits
+    score -= (
+        weights.escape
+        * articulation_penalty(
+            pos, blocked, size
+        )
     )
 
     return score
 
 
-# Main decision-making function
-def choose_move(state, possible_opponents=None):
+# Main adaptive decision-making function
+def _choose_move(
+    state,
+    possible_opponents=None,
+    timer=None
+):
 
     board = state.board
     size = board.size
@@ -470,93 +522,207 @@ def choose_move(state, possible_opponents=None):
     if len(candidates) == 1:
         return next(iter(candidates))
 
-    scores = {}
-    candidate_blocks = {}
+    # Select adaptive strategy
+    try:
 
-    # First evaluate all legal moves
-    for direction, target in candidates.items():
-
-        new_blocked = blocked | {board.pos}
-
-        if board.opp is not None:
-
-            new_blocked.add(board.opp)
-
-        candidate_blocks[direction] = new_blocked
-
-        score = evaluate_position(
-            target, new_blocked, size
+        my_blocked = blocked | (
+            {board.opp}
+            if board.opp is not None
+            else set()
         )
 
-        # Visible opponent territory control
+        my_area = flood_fill(
+            board.pos,
+            my_blocked,
+            size
+        )
+
+        opponent_area = None
+
         if board.opp is not None:
 
-            opponent = board.opp
+            # Estimate territory using Voronoi ownership
+            mine = bfs(
+                board.pos,
+                blocked | {board.opp},
+                size
+            )
 
-            score += 4 * voronoi(
-                target,
-                opponent,
+            theirs = bfs(
+                board.opp,
                 blocked | {board.pos},
                 size
             )
 
-            opponent_options = list(
-                neighbours(
-                    opponent,
-                    new_blocked | {target},
-                    size
-                )
+            all_cells = mine.keys() | theirs.keys()
+
+            my_control = sum(
+                mine.get(c, 999) < theirs.get(c, 999)
+                for c in all_cells
             )
 
-            score -= len(opponent_options) * 5
+            opponent_area = sum(
+                theirs.get(c, 999) < mine.get(c, 999)
+                for c in all_cells
+            )
 
-            if distance(target, opponent) == 1:
-                score -= 45
+            advantage = my_control - opponent_area
 
-            if opponent_options:
+            weights = select_strategy(
+                state,
+                my_area,
+                my_area - advantage,
+                len(candidates)
+            )
 
-                worst_territory = min(
-                    flood_fill(
+        else:
+
+            weights = select_strategy(
+                state,
+                my_area,
+                None,
+                len(candidates)
+            )
+
+    except SearchTimeout:
+
+        from safety import emergency_move
+
+        return emergency_move(state)
+
+    scores = {}
+    candidate_blocks = {}
+
+    # Evaluate all legal movements
+    for direction, target in candidates.items():
+
+        if timer is not None and timer.expired():
+            break
+
+        try:
+
+            new_blocked = blocked | {board.pos}
+
+            if board.opp is not None:
+
+                new_blocked.add(board.opp)
+
+            candidate_blocks[direction] = new_blocked
+
+            score = evaluate_position(
+                target,
+                new_blocked,
+                size,
+                weights
+            )
+
+            # Visible opponent territory control
+            if board.opp is not None:
+
+                opponent = board.opp
+
+                score += (
+                    4 * weights.territory
+                    * voronoi(
                         target,
-                        new_blocked | {opp_next},
+                        opponent,
+                        blocked | {board.pos},
                         size
                     )
-                    for opp_next in opponent_options
                 )
 
-                score += worst_territory * 2
+                opponent_options = list(
+                    neighbours(
+                        opponent,
+                        new_blocked | {target},
+                        size
+                    )
+                )
 
-        # Bomb collection preference
-        if state.pickup:
+                # Adaptive aggression
+                score -= (
+                    len(opponent_options)
+                    * 5
+                    * weights.aggression
+                )
 
-            if target == CENTER:
-                score += 50
+                # Adaptive risk avoidance
+                if distance(target, opponent) == 1:
 
-            else:
-                score -= distance(
-                    target, CENTER
-                ) * 3
+                    score -= 45 * weights.risk
 
-        # Active bomb avoidance
-        if state.placed is not None:
+                if opponent_options:
 
-            if distance(
-                target, state.placed.pos
-            ) <= 1:
+                    worst_territory = min(
+                        flood_fill(
+                            target,
+                            new_blocked | {opp_next},
+                            size
+                        )
+                        for opp_next in opponent_options
+                    )
 
-                score -= 1000
+                    score += (
+                        worst_territory
+                        * 2
+                        * weights.escape
+                    )
 
-        # Hidden opponent risk
-        if board.opp is None and possible_opponents:
+            # Adaptive bomb collection preference
+            if state.pickup:
 
-            score -= opponent_risk(
-                target, possible_opponents
-            )
+                if target == CENTER:
 
-        scores[direction] = score
+                    score += 50 * weights.bomb
 
-    # NEW: Beam search when opponent is hidden
-    # or movement-only minimax is unavailable
+                else:
+
+                    score -= (
+                        distance(target, CENTER)
+                        * 3
+                        * weights.bomb
+                    )
+
+            # Active bomb avoidance
+            if state.placed is not None:
+
+                if distance(
+                    target, state.placed.pos
+                ) <= 1:
+
+                    score -= 1000
+
+            # Adaptive hidden opponent risk
+            if board.opp is None and possible_opponents:
+
+                score -= (
+                    weights.risk
+                    * opponent_risk(
+                        target,
+                        possible_opponents,
+                        timer=timer
+                    )
+                )
+
+            scores[direction] = score
+
+        except SearchTimeout:
+
+            break
+
+    # Emergency fallback
+    if not scores:
+
+        from safety import emergency_move
+
+        return emergency_move(state)
+
+    # Preserve completed candidate evaluation
+    if len(scores) != len(candidates):
+
+        return max(scores, key=scores.get)
+
+    # Adaptive beam search
     if (
         state.placed is None
         and (
@@ -566,7 +732,9 @@ def choose_move(state, possible_opponents=None):
     ):
 
         deadline = (
-            time.perf_counter() + BEAM_TIME
+            timer.sub_deadline(BEAM_TIME)
+            if timer is not None
+            else time.perf_counter() + BEAM_TIME
         )
 
         ordered = sorted(
@@ -584,7 +752,7 @@ def choose_move(state, possible_opponents=None):
             if remaining <= 0:
                 break
 
-            # Share the remaining budget fairly
+            # Share remaining budget across candidates
             move_deadline = (
                 time.perf_counter()
                 + remaining / (len(ordered) - i)
@@ -592,30 +760,88 @@ def choose_move(state, possible_opponents=None):
 
             target = candidates[direction]
 
-            new_blocked = candidate_blocks[
-                direction
-            ]
+            new_blocked = candidate_blocks[direction]
 
-            greedy = survival_path(
-                target, new_blocked, size
-            )
-
-            beam_path = beam_survival(
-                target,
-                new_blocked,
-                size,
+            token = _active_deadline.set(
                 move_deadline
             )
+
+            try:
+
+                greedy = survival_path(
+                    target,
+                    new_blocked,
+                    size
+                )
+
+                beam_path = beam_survival(
+                    target,
+                    new_blocked,
+                    size,
+                    move_deadline,
+                    weights
+                )
+
+            except SearchTimeout:
+
+                continue
+
+            finally:
+
+                _active_deadline.reset(token)
 
             improvement = max(
                 0, beam_path - greedy
             )
 
-            scores[direction] += improvement * 18
+            scores[direction] += (
+                improvement
+                * 18
+                * weights.survival
+            )
 
+    # Select highest scoring movement
     best_move = max(
-        scores, key=scores.get
+        scores,
+        key=scores.get
     )
 
-    # Advanced minimax when available
-    return search_move(state, best_move)
+    # Respect global deadline
+    if timer is not None and timer.expired():
+
+        return best_move
+
+    # Advanced minimax search
+    return search_move(
+        state,
+        best_move,
+        timer=timer
+    )
+
+
+# Public strategy interface
+def choose_move(
+    state,
+    possible_opponents=None,
+    timer=None
+):
+
+    deadline = (
+        timer.sub_deadline(timer.remaining())
+        if timer is not None
+        else None
+    )
+
+    token = _active_deadline.set(deadline)
+
+    try:
+
+        return _choose_move(
+            state,
+            possible_opponents,
+            timer
+        )
+
+    finally:
+
+        _active_deadline.reset(token)

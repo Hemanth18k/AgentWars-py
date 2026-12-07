@@ -29,7 +29,6 @@ Available Actions (returned by `on_turn`):
 from __future__ import annotations
 
 import random
-import time
 from typing import Any
 
 from strategy import choose_move
@@ -38,6 +37,8 @@ from opponent import update_opponent
 from safety import valid_directions, emergency_move
 from endgame import choose_endgame
 
+from time_manager import TimeManager, SearchTimeout
+
 from client import (
     Action,
     EndInfo,
@@ -45,12 +46,15 @@ from client import (
     TurnState,
     move,
     place_bomb,
-    run_agent,
+    run_agent
 )
+
 
 TIME_BUDGET = 1.8
 
-tournament_state: dict[str, Any] = {
+
+# Tournament statistics
+tournament_state = {
     "matches": 0,
     "wins": 0,
     "draws": 0,
@@ -58,14 +62,47 @@ tournament_state: dict[str, Any] = {
     "decisions": 0,
     "fallbacks": 0,
     "errors": 0,
+    "timeouts": 0,
     "endgame_moves": 0,
+    "bombs_placed": 0,
+    "bomb_escape_moves": 0,
+    "total_decision_ms": 0.0,
     "max_decision_ms": 0.0,
+    "strategy_usage": {}
 }
 
 
+# Safely update statistics
+def increment(stats, key, amount=1):
+
+    stats[key] = stats.get(key, 0) + amount
+
+
+# Record strategy usage
+def record_strategy(
+    mode,
+    match_state,
+    tournament_state
+):
+
+    match_state["current_strategy"] = mode
+
+    match_usage = match_state.setdefault(
+        "strategy_usage", {}
+    )
+
+    total_usage = tournament_state.setdefault(
+        "strategy_usage", {}
+    )
+
+    increment(match_usage, mode)
+    increment(total_usage, mode)
+
+
+# Initialize each match
 def setup_match(
     start: StartInfo,
-    tournament_state: dict[str, Any],
+    tournament_state: dict[str, Any]
 ) -> dict[str, Any]:
 
     return {
@@ -74,152 +111,479 @@ def setup_match(
         "rng": random.Random(),
         "opponent_positions": {start.opp_start},
         "opponent_turn": 0,
+        "current_strategy": None,
+        "strategy_usage": {},
+        "decisions": 0,
+        "fallbacks": 0,
+        "timeouts": 0,
+        "errors": 0,
+        "total_decision_ms": 0.0,
+        "max_decision_ms": 0.0
     }
 
 
+# Record match and tournament statistics
+def record_stat(
+    match_state,
+    tournament_state,
+    key,
+    amount=1
+):
+
+    increment(match_state, key, amount)
+    increment(tournament_state, key, amount)
+
+
+# Main decision-making function
 def on_turn(
     state: TurnState,
     match_state: dict[str, Any],
-    tournament_state: dict[str, Any],
+    tournament_state: dict[str, Any]
 ) -> Action:
 
-    started = time.perf_counter()
+    # Shared global execution deadline
+    timer = TimeManager(TIME_BUDGET)
 
     fallback = emergency_move(state)
     valid = valid_directions(state)
 
+    chosen = fallback
+
+    mode = "FALLBACK"
+
     try:
 
         if not valid:
+            mode = "NO_LEGAL_MOVE"
             return move(fallback)
 
-        # Priority 1: Opponent tracking
-        possible_opponents = update_opponent(
-            state,
-            match_state
-        )
+        if fallback not in valid:
 
-        # Priority 2: Active bomb avoidance
+            fallback = valid[0]
+            chosen = fallback
+
+        timer.check()
+
+        # STEP 1: Active bomb survival
         if state.placed is not None:
 
-            chosen = choose_move(
+            candidate = safe_bomb_move(
                 state,
-                possible_opponents
+                fallback,
+                timer=timer
             )
 
-            chosen = safe_bomb_move(
-                state,
-                chosen
-            )
+            if candidate in valid:
 
-        else:
+                chosen = candidate
+                mode = "BOMB_ESCAPE"
 
-            # Priority 3: Strategic bomb placement
-            if state.has_bomb:
-
-                countdown = choose_bomb(state)
-
-                if countdown in (2, 3, 4, 5):
-
-                    if time.perf_counter() - started < TIME_BUDGET:
-
-                        return place_bomb(countdown)
-
-            # Priority 4: Endgame optimization
-            
-            endgame_move = choose_endgame(
-    state, possible_opponents
-)
-            if endgame_move in valid:
-
-                chosen = endgame_move
-
-                tournament_state["endgame_moves"] = (
-                    tournament_state.get(
-                        "endgame_moves", 0
-                    ) + 1
+                record_stat(
+                    match_state,
+                    tournament_state,
+                    "bomb_escape_moves"
                 )
 
             else:
 
-                # Priority 5: Advanced movement
-                chosen = choose_move(
-                    state,
-                    possible_opponents
+                record_stat(
+                    match_state,
+                    tournament_state,
+                    "fallbacks"
                 )
 
-        # Priority 6: Validate movement
+            timer.check()
+
+            # Maintain opponent tracking
+            if timer.can_run(0.05):
+
+                update_opponent(
+                    state,
+                    match_state,
+                    timer=timer
+                )
+
+            return move(chosen)
+
+        # STEP 2: Track opponent
+        possible_opponents = update_opponent(
+            state,
+            match_state,
+            timer=timer
+        )
+
+        timer.check()
+
+        # STEP 3: Bomb placement strategy
+        if (
+            state.has_bomb
+            and timer.can_run(0.15)
+        ):
+
+            countdown = choose_bomb(
+                state,
+                timer=timer
+            )
+
+            if countdown in (2, 3, 4, 5):
+
+                mode = "BOMB_PLACEMENT"
+
+                record_stat(
+                    match_state,
+                    tournament_state,
+                    "bombs_placed"
+                )
+
+                return place_bomb(countdown)
+
+            timer.check()
+
+        # STEP 4: Exact endgame optimization
+        endgame_move = None
+
+        if timer.can_run(0.10):
+
+            endgame_move = choose_endgame(
+                state,
+                possible_opponents,
+                timer=timer
+            )
+
+            if endgame_move in valid:
+
+                chosen = endgame_move
+                mode = "EXACT_ENDGAME"
+
+                record_stat(
+                    match_state,
+                    tournament_state,
+                    "endgame_moves"
+                )
+
+            timer.check()
+
+        # STEP 5: Adaptive main strategy
+        if endgame_move not in valid:
+
+            if timer.can_run(0.10):
+
+                strategy_info = {}
+
+                candidate = choose_move(
+                    state,
+                    possible_opponents,
+                    timer=timer,
+                    strategy_info=strategy_info
+                )
+
+                if candidate in valid:
+
+                    chosen = candidate
+
+                    mode = strategy_info.get(
+                        "mode",
+                        "ADAPTIVE_UNCLASSIFIED"
+                    )
+
+                else:
+
+                    record_stat(
+                        match_state,
+                        tournament_state,
+                        "fallbacks"
+                    )
+
+                timer.check()
+
+            else:
+
+                record_stat(
+                    match_state,
+                    tournament_state,
+                    "fallbacks"
+                )
+
+        # STEP 6: Final movement validation
         if chosen not in valid:
 
-            tournament_state["fallbacks"] = (
-                tournament_state.get("fallbacks", 0) + 1
+            record_stat(
+                match_state,
+                tournament_state,
+                "fallbacks"
             )
 
             chosen = fallback
-
-        # Priority 7: Time monitoring
-        elapsed = time.perf_counter() - started
-
-        if elapsed >= TIME_BUDGET:
-
-            tournament_state["fallbacks"] = (
-                tournament_state.get("fallbacks", 0) + 1
-            )
-
-            return move(fallback)
+            mode = "FALLBACK"
 
         return move(chosen)
 
-    except Exception as error:
+    # Global deadline protection
+    except SearchTimeout:
 
-        tournament_state["errors"] = (
-            tournament_state.get("errors", 0) + 1
+        record_stat(
+            match_state,
+            tournament_state,
+            "timeouts"
         )
 
-        tournament_state["fallbacks"] = (
-            tournament_state.get("fallbacks", 0) + 1
+        record_stat(
+            match_state,
+            tournament_state,
+            "fallbacks"
+        )
+
+        return move(
+            chosen if chosen in valid else fallback
+        )
+
+    # Unexpected error protection
+    except Exception as error:
+
+        record_stat(
+            match_state,
+            tournament_state,
+            "errors"
+        )
+
+        record_stat(
+            match_state,
+            tournament_state,
+            "fallbacks"
         )
 
         print("Strategy error:", error)
 
-        return move(fallback)
+        return move(
+            chosen if chosen in valid else fallback
+        )
 
     finally:
 
-        elapsed_ms = (
-            time.perf_counter() - started
-        ) * 1000
+        elapsed_ms = timer.elapsed() * 1000
 
-        tournament_state["decisions"] = (
-            tournament_state.get("decisions", 0) + 1
+        record_strategy(
+            mode,
+            match_state,
+            tournament_state
+        )
+
+        record_stat(
+            match_state,
+            tournament_state,
+            "decisions"
+        )
+
+        record_stat(
+            match_state,
+            tournament_state,
+            "total_decision_ms",
+            elapsed_ms
+        )
+
+        match_state["max_decision_ms"] = max(
+            match_state.get(
+                "max_decision_ms", 0.0
+            ),
+            elapsed_ms
         )
 
         tournament_state["max_decision_ms"] = max(
             tournament_state.get(
-                "max_decision_ms", 0
+                "max_decision_ms", 0.0
             ),
             elapsed_ms
         )
 
 
+# Print strategy usage
+def print_strategy_usage(usage):
+
+    total = sum(usage.values())
+
+    if not total:
+        return
+
+    for mode, count in sorted(
+        usage.items(),
+        key=lambda item: item[1],
+        reverse=True
+    ):
+
+        percentage = count / total * 100
+
+        print(
+            f"{mode}: "
+            f"{count} ({percentage:.1f}%)"
+        )
+
+
+# Update match results
 def on_match_end(
     end: EndInfo,
     match_state: dict[str, Any],
-    tournament_state: dict[str, Any],
-) -> None:
+    tournament_state: dict[str, Any]
+):
 
-    tournament_state["matches"] += 1
+    increment(tournament_state, "matches")
 
     if end.is_draw:
-        tournament_state["draws"] += 1
+
+        increment(tournament_state, "draws")
+
+        result = "DRAW"
 
     elif end.is_win:
-        tournament_state["wins"] += 1
+
+        increment(tournament_state, "wins")
+
+        result = "VICTORY"
 
     else:
-        tournament_state["losses"] += 1
+
+        increment(tournament_state, "losses")
+
+        result = "DEFEAT"
+
+    matches = tournament_state.get("matches", 0)
+    wins = tournament_state.get("wins", 0)
+    draws = tournament_state.get("draws", 0)
+    losses = tournament_state.get("losses", 0)
+
+    decisions = tournament_state.get(
+        "decisions", 0
+    )
+
+    match_decisions = match_state.get(
+        "decisions", 0
+    )
+
+    win_rate = (
+        wins / matches * 100
+        if matches else 0
+    )
+
+    non_loss_rate = (
+        (wins + draws) / matches * 100
+        if matches else 0
+    )
+
+    average_ms = (
+        tournament_state.get(
+            "total_decision_ms", 0
+        ) / decisions
+        if decisions else 0
+    )
+
+    match_average_ms = (
+        match_state.get(
+            "total_decision_ms", 0
+        ) / match_decisions
+        if match_decisions else 0
+    )
+
+    # Current match statistics
+    print("\n========== MATCH RESULT ==========")
+
+    print("Result:", result)
+    print("Reason:", end.reason)
+    print("Final turn:", end.t)
+    print("Decisions:", match_decisions)
+
+    print(
+        "Fallbacks:",
+        match_state.get("fallbacks", 0)
+    )
+
+    print(
+        "Timeouts:",
+        match_state.get("timeouts", 0)
+    )
+
+    print(
+        "Errors:",
+        match_state.get("errors", 0)
+    )
+
+    print(
+        f"Average decision: "
+        f"{match_average_ms:.2f} ms"
+    )
+
+    print(
+        f"Maximum decision: "
+        f"{match_state.get('max_decision_ms', 0):.2f} ms"
+    )
+
+    print("\n----- MATCH STRATEGY USAGE -----")
+
+    print_strategy_usage(
+        match_state.get("strategy_usage", {})
+    )
+
+    # Overall tournament statistics
+    print("\n========== AGENT STATISTICS ==========")
+
+    print("Matches:", matches)
+    print("Wins:", wins)
+    print("Draws:", draws)
+    print("Losses:", losses)
+
+    print(f"Win rate: {win_rate:.2f}%")
+    print(f"Non-loss rate: {non_loss_rate:.2f}%")
+
+    print("Decisions:", decisions)
+
+    print(
+        "Fallbacks:",
+        tournament_state.get("fallbacks", 0)
+    )
+
+    print(
+        "Timeouts:",
+        tournament_state.get("timeouts", 0)
+    )
+
+    print(
+        "Errors:",
+        tournament_state.get("errors", 0)
+    )
+
+    print(
+        "Bombs placed:",
+        tournament_state.get("bombs_placed", 0)
+    )
+
+    print(
+        "Bomb escape moves:",
+        tournament_state.get("bomb_escape_moves", 0)
+    )
+
+    print(
+        "Endgame moves:",
+        tournament_state.get("endgame_moves", 0)
+    )
+
+    print(
+        f"Average decision: "
+        f"{average_ms:.2f} ms"
+    )
+
+    print(
+        f"Maximum decision: "
+        f"{tournament_state.get('max_decision_ms', 0):.2f} ms"
+    )
+
+    print("\n----- TOTAL STRATEGY USAGE -----")
+
+    print_strategy_usage(
+        tournament_state.get("strategy_usage", {})
+    )
+
+    print("======================================\n")
 
 
+# Start agent
 if __name__ == "__main__":
 
     run_agent(
