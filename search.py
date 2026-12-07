@@ -1,5 +1,4 @@
 
-
 import time
 from functools import lru_cache
 from client.types import DIR_DELTAS
@@ -426,8 +425,8 @@ def search_move(
     if board.opp is None:
         return fallback
 
-    # Bomb strategy is handled separately
-    if state.placed or state.pickup or state.has_bomb:
+    # Disable movement-only minimax during active bomb situations
+    if state.placed is not None or state.has_bomb:
         return fallback
 
     deadline = time.perf_counter() + time_limit
